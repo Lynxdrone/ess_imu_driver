@@ -20,6 +20,7 @@
 #include <assert.h>
 #include <errno.h>  // Error number definitions
 #include <fcntl.h>  // File control definitions
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -93,8 +94,30 @@ int uartRelease(void) {
 **                      bytes to read
 ** Return value:        # of bytes returned by COM port, or -1=NG
 *****************************************************************************/
+// Overall timeout of one readComPort() call. With VMIN > 0 the termios VTIME
+// is only an inter-character timer, so a plain read() blocks forever when the
+// IMU does not answer at all (driver hangs in init and ignores SIGINT).
+#define READ_TIMEOUT_MS 2000
+
 int readComPort(unsigned char* bytesToRead, int size) {
-  return read(fd_serial, bytesToRead, size);
+  int total = 0;
+  while (total < size) {
+    struct pollfd pfd = {fd_serial, POLLIN, 0};
+    int ret = poll(&pfd, 1, READ_TIMEOUT_MS);
+    if (ret < 0) {
+      if (errno == EINTR) return total;  // let caller check ros::ok()
+      return total > 0 ? total : -1;
+    }
+    if (ret == 0) return total;  // timeout: return what we have
+    int n = read(fd_serial, bytesToRead + total, size - total);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN) continue;
+      return total > 0 ? total : -1;
+    }
+    if (n == 0) return total;
+    total += n;
+  }
+  return total;
 }
 
 /*****************************************************************************
@@ -153,8 +176,15 @@ int openComPort(const char* comPortPath, speed_t baudRate) {
 
   if (fd_serial < 0)  // Opening of port is NG
   {
-    printf("Unable to open com Port %s\n", comPortPath);
+    printf("Unable to open com Port %s (%s)\n", comPortPath, strerror(errno));
     return NG;
+  }
+
+  // Exclusive access: any other process opening the port afterwards gets EBUSY
+  // instead of silently sharing (and corrupting) the IMU byte stream.
+  if (ioctl(fd_serial, TIOCEXCL) != 0) {
+    printf("Warning: could not get exclusive access to %s (%s)\n", comPortPath,
+           strerror(errno));
   }
 
   // Get the current options for the port...

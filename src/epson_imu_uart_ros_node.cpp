@@ -57,6 +57,8 @@
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <string>
 #include <termios.h>
@@ -73,6 +75,33 @@ string serial_port;
 //=========================================================================
 //------------------------ IMU Initialization -----------------------------
 //=========================================================================
+
+// Send END_SAMPLING and flush until no more burst data arrives.
+bool stop_sampling_and_drain() {
+  for (int i = 0; i < 20; i++) {
+    registerWriteByte(CMD_WINDOW0, ADDR_MODE_CTRL_HI, CMD_END_SAMPLING, false);
+    seDelayMS(100);  // let the sensor finish the sample being sent
+    purgeComPort();
+    seDelayMS(30);   // > 10 sample periods at 400 Hz
+    if (numBytesReadComPort() == 0) return true;
+  }
+  return false;
+}
+
+// True if the IMU answers a register read at all (4-byte reply).
+bool imu_responds() {
+  unsigned char cmd_win[3] = {ADDR_WIN_CTRL | 0x80, CMD_WINDOW0, 0x0D};  // 0x0D = UART delimiter
+  unsigned char cmd_rd[3] = {ADDR_MODE_CTRL_LO & 0x7E, 0x00, 0x0D};
+  unsigned char resp[4];
+  for (int i = 0; i < 3; i++) {
+    purgeComPort();
+    writeComPort(cmd_win, 3);
+    seDelayMicroSecs(100);
+    writeComPort(cmd_rd, 3);
+    if (readComPort(resp, 4) == 4) return true;
+  }
+  return false;
+}
 
 bool init_imu(const struct EpsonOptions& options) {
   ROS_INFO("Initializing HCL layer...");
@@ -105,6 +134,28 @@ bool init_imu(const struct EpsonOptions& options) {
   // So sending dummy command may work around this condition
   // Investigation TBD
   sensorDummyWrite();
+
+  // The RESET pin is not wired (generic hcl_gpio stub), so sensorHWReset() is
+  // only a delay. If a previous driver instance was killed, the IMU can still
+  // be in SAMPLING mode, streaming burst data that corrupts every register
+  // read below ("failed to power on Sensor", exit 255). Stop sampling, wait
+  // until the line is quiet, then software-reset to start from a known state.
+  if (!stop_sampling_and_drain()) {
+    ROS_WARN("IMU line still not quiet after END_SAMPLING, continuing anyway");
+  }
+  sensorReset();
+  purgeComPort();
+
+  // Fail fast instead of looping ~3000 x read-timeout in sensorPowerOn().
+  if (!imu_responds()) {
+    ROS_ERROR("Error: IMU does not answer on %s (UART silent). "
+              "A USB reset does not help: the IMU must be power cycled.",
+              serial_port.c_str());
+    uartRelease();
+    gpioRelease();
+    seRelease();
+    return false;
+  }
 
   ROS_INFO("Checking sensor NOT_READY status...");
   if (!sensorPowerOn()) {
@@ -372,12 +423,22 @@ int main(int argc, char** argv) {
       nh.advertise<sensor_msgs::Temperature>("epson_tempc", 1);
 
   sensor_msgs::Imu imu_msg;
-  for (int i = 0; i < 9; i++) {
-    imu_msg.orientation_covariance[i] = 0;
-    imu_msg.angular_velocity_covariance[i] = 0;
-    imu_msg.linear_acceleration_covariance[i] = 0;
-  }
-  imu_msg.orientation_covariance[0] = -1;
+  imu_msg.orientation_covariance = {0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01};
+  imu_msg.angular_velocity_covariance = {0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.001};
+  imu_msg.linear_acceleration_covariance = {0.001, 0, 0, 0, 0.01, 0, 0, 0, 0.01};
+
+  // Adaptive linear acceleration covariance (see main loop).
+  const double GRAVITY = 9.80665;
+  const double accel_cov_base[3] = {imu_msg.linear_acceleration_covariance[0],
+                                    imu_msg.linear_acceleration_covariance[4],
+                                    imu_msg.linear_acceleration_covariance[8]};
+  double accel_cov_threshold, accel_cov_max_factor, accel_cov_decay_time;
+  np.param("accel_cov_threshold", accel_cov_threshold, 5.0);    // m/s^2 above expected value
+  np.param("accel_cov_max_factor", accel_cov_max_factor, 100.0); // cap of the inflation factor
+  np.param("accel_cov_decay_time", accel_cov_decay_time, 0.2);   // s, return-to-nominal time constant
+  if (accel_cov_threshold <= 0.0) accel_cov_threshold = 5.0;
+  double cov_factor[3] = {1.0, 1.0, 1.0};
+  double last_cov_stamp = 0.0;
 
   ros::Publisher imu_pub = nh.advertise<sensor_msgs::Imu>("epson_imu", 1);
 #ifdef PUB_RPY
@@ -438,6 +499,31 @@ int main(int argc, char** argv) {
       imu_msg.orientation.y = myQuaternion[1];
       imu_msg.orientation.z = myQuaternion[2];
       imu_msg.orientation.w = myQuaternion[3];
+
+      // Adaptive accel covariance: inflate on acceleration spikes, then
+      // relax back to the nominal value once the data is normal again.
+      {
+        const double t_now = imu_msg.header.stamp.toSec();
+        const double dt = (last_cov_stamp > 0.0) ? std::max(0.0, t_now - last_cov_stamp) : 0.0;
+        last_cov_stamp = t_now;
+        const double decay = (accel_cov_decay_time > 0.0) ? std::exp(-dt / accel_cov_decay_time) : 0.0;
+        // Excess w.r.t. the expected value: 0 on x/y, gravity on z.
+        const double excess[3] = {
+            std::fabs(imu_msg.linear_acceleration.x),
+            std::fabs(imu_msg.linear_acceleration.y),
+            std::fabs(std::fabs(imu_msg.linear_acceleration.z) - GRAVITY)};
+        for (int i = 0; i < 3; i++) {
+          // Target factor follows the acceleration level (squared: it is a variance).
+          double target = 1.0;
+          if (excess[i] > accel_cov_threshold) {
+            const double ratio = excess[i] / accel_cov_threshold;
+            target = std::min(ratio * ratio, accel_cov_max_factor);
+          }
+          // Jump up immediately, decay exponentially back towards the target.
+          cov_factor[i] = std::max(target, 1.0 + (cov_factor[i] - 1.0) * decay);
+          imu_msg.linear_acceleration_covariance[4 * i] = accel_cov_base[i] * cov_factor[i];
+        }
+      }
       imu_pub.publish(imu_msg);
       // Publish temperature
       tempc_msg.header = imu_msg.header;
